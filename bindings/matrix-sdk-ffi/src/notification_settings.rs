@@ -438,6 +438,7 @@ pub struct NotificationSettings {
     sdk_client: MatrixClient,
     sdk_notification_settings: Arc<AsyncRwLock<SdkNotificationSettings>>,
     pushrules_event_handler: Arc<RwLock<Option<EventHandlerHandle>>>,
+    delegate: Arc<RwLock<Option<Arc<dyn NotificationSettingsDelegate>>>>,
 }
 
 impl NotificationSettings {
@@ -449,6 +450,13 @@ impl NotificationSettings {
             sdk_client,
             sdk_notification_settings: Arc::new(AsyncRwLock::new(sdk_notification_settings)),
             pushrules_event_handler: Arc::new(RwLock::new(None)),
+            delegate: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    fn notify_delegate(&self) {
+        if let Some(delegate) = self.delegate.read().unwrap().as_ref() {
+            delegate.settings_did_change();
         }
     }
 }
@@ -469,12 +477,15 @@ impl NotificationSettings {
             let delegate: Arc<dyn NotificationSettingsDelegate> = Arc::from(delegate);
 
             // Add an event handler to listen to `PushRulesEvent`
-            let event_handler =
+            let event_handler = {
+                let delegate = delegate.clone();
                 self.sdk_client.add_event_handler(move |_: PushRulesEvent| async move {
                     delegate.settings_did_change();
-                });
+                })
+            };
 
             *self.pushrules_event_handler.write().unwrap() = Some(event_handler);
+            *self.delegate.write().unwrap() = Some(delegate);
         } else {
             // Remove the event handler if there is no delegate
             let event_handler = &mut *self.pushrules_event_handler.write().unwrap();
@@ -482,6 +493,7 @@ impl NotificationSettings {
                 self.sdk_client.remove_event_handler(event_handler.clone());
             }
             *event_handler = None;
+            *self.delegate.write().unwrap() = None;
         }
     }
 
@@ -750,6 +762,29 @@ impl NotificationSettings {
         Ok(())
     }
 
+    /// Whether account-level notifications are enabled (`.m.rule.master`
+    /// disabled).
+    pub async fn is_account_notifications_enabled(
+        &self,
+    ) -> Result<bool, NotificationSettingsError> {
+        let notification_settings = self.sdk_notification_settings.read().await;
+        Ok(notification_settings.is_account_notifications_enabled().await)
+    }
+
+    /// Enable or disable account-level notifications (`.m.rule.master`).
+    ///
+    /// - `enabled = true` disables `.m.rule.master` (notifications active).
+    /// - `enabled = false` enables `.m.rule.master` (notifications muted).
+    pub async fn set_account_notifications_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<(), NotificationSettingsError> {
+        let notification_settings = self.sdk_notification_settings.read().await;
+        notification_settings.set_account_notifications_enabled(enabled).await?;
+        self.notify_delegate();
+        Ok(())
+    }
+
     /// Sets a custom push rule with the given actions and conditions.
     pub async fn set_custom_push_rule(
         &self,
@@ -802,5 +837,75 @@ impl NotificationSettings {
         let raw_push_rules =
             self.sdk_client.account().account_data::<PushRulesEventContent>().await?;
         Ok(raw_push_rules.map(|raw| serde_json::to_string(&raw)).transpose()?)
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use matrix_sdk::test_utils::mocks::MatrixMockServer;
+    use ruma::push::{PredefinedOverrideRuleId, RuleKind};
+
+    use super::*;
+
+    struct TestDelegate {
+        call_count: Arc<AtomicUsize>,
+    }
+
+    impl NotificationSettingsDelegate for TestDelegate {
+        fn settings_did_change(&self) {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_account_notifications_enabled_and_delegate() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let sdk_settings = client.notification_settings().await;
+        let ffi_settings = NotificationSettings::new(client.clone(), sdk_settings);
+
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let delegate = Box::new(TestDelegate { call_count: call_count.clone() });
+        ffi_settings.set_delegate(Some(delegate));
+
+        // Default state: master rule is disabled => account notifications are
+        // enabled.
+        assert!(ffi_settings.is_account_notifications_enabled().await.unwrap());
+        assert_eq!(call_count.load(Ordering::SeqCst), 0);
+
+        // Disabling account notifications (`enabled = false`) => enables
+        // `.m.rule.master`.
+        {
+            let _guard = server
+                .mock_enable_push_rule(RuleKind::Override, PredefinedOverrideRuleId::Master)
+                .ok()
+                .mock_once()
+                .mount_as_scoped()
+                .await;
+
+            ffi_settings.set_account_notifications_enabled(false).await.unwrap();
+            assert!(!ffi_settings.is_account_notifications_enabled().await.unwrap());
+            assert_eq!(call_count.load(Ordering::SeqCst), 1);
+        }
+
+        // Enabling account notifications (`enabled = true`) => disables
+        // `.m.rule.master`.
+        {
+            let _guard = server
+                .mock_enable_push_rule(RuleKind::Override, PredefinedOverrideRuleId::Master)
+                .ok()
+                .mock_once()
+                .mount_as_scoped()
+                .await;
+
+            ffi_settings.set_account_notifications_enabled(true).await.unwrap();
+            assert!(ffi_settings.is_account_notifications_enabled().await.unwrap());
+            assert_eq!(call_count.load(Ordering::SeqCst), 2);
+        }
     }
 }

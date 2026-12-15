@@ -1,8 +1,8 @@
 use ruma::{
     RoomId,
     push::{
-        Action, NewPushRule, PredefinedContentRuleId, PredefinedOverrideRuleId,
-        RemovePushRuleError, RuleKind, Ruleset,
+        Action, ConditionalPushRule, NewPushRule, PredefinedContentRuleId,
+        PredefinedOverrideRuleId, RemovePushRuleError, RuleKind, Ruleset,
     },
 };
 
@@ -122,6 +122,12 @@ impl RuleCommands {
             // Handle specific case for
             // `PredefinedOverrideRuleId::IsUserMention`
             self.set_user_mention_enabled(enabled)
+        } else if kind == RuleKind::Override && rule_id == PredefinedOverrideRuleId::Master.as_str()
+        {
+            if self.rules.get(RuleKind::Override, PredefinedOverrideRuleId::Master).is_none() {
+                self.rules.override_.insert(ConditionalPushRule::master());
+            }
+            self.set_enabled_internal(kind, rule_id, enabled)
         } else {
             self.set_enabled_internal(kind, rule_id, enabled)
         }
@@ -233,7 +239,7 @@ mod tests {
         push::{
             Action, NewPushRule, NewSimplePushRule, PredefinedContentRuleId,
             PredefinedOverrideRuleId, PredefinedUnderrideRuleId, RemovePushRuleError, RuleKind,
-            SoundTweakValue, Tweak,
+            Ruleset, SoundTweakValue, Tweak,
         },
     };
 
@@ -391,6 +397,26 @@ mod tests {
         assert_eq!(
             rule_commands.set_rule_enabled(RuleKind::Room, "unknown_rule_id", true),
             Err(NotificationSettingsError::RuleNotFound("unknown_rule_id".to_owned()))
+        );
+    }
+
+    #[async_test]
+    async fn test_set_rule_enabled_master_when_absent() {
+        let mut rule_commands = RuleCommands::new(Ruleset::new());
+        rule_commands
+            .set_rule_enabled(RuleKind::Override, PredefinedOverrideRuleId::Master.as_str(), true)
+            .unwrap();
+
+        let rule =
+            rule_commands.rules.get(RuleKind::Override, PredefinedOverrideRuleId::Master).unwrap();
+        assert!(rule.enabled());
+        assert_eq!(rule_commands.commands.len(), 1);
+        assert_matches!(&rule_commands.commands[0],
+            Command::SetPushRuleEnabled { kind, rule_id, enabled } => {
+                assert_eq!(kind, &RuleKind::Override);
+                assert_eq!(rule_id, PredefinedOverrideRuleId::Master.as_str());
+                assert!(enabled);
+            }
         );
     }
 

@@ -5,8 +5,8 @@ use indexmap::IndexSet;
 use ruma::{
     RoomId,
     push::{
-        AnyPushRuleRef, PatternedPushRule, PredefinedContentRuleId, PredefinedOverrideRuleId,
-        PredefinedUnderrideRuleId, PushCondition, RuleKind, Ruleset,
+        AnyPushRuleRef, ConditionalPushRule, PatternedPushRule, PredefinedContentRuleId,
+        PredefinedOverrideRuleId, PredefinedUnderrideRuleId, PushCondition, RuleKind, Ruleset,
     },
 };
 
@@ -231,6 +231,19 @@ impl Rules {
         self.ruleset.content.iter().filter(|r| !r.default && r.pattern == keyword).collect()
     }
 
+    /// Get whether account-level notifications are enabled.
+    ///
+    /// Account notifications are controlled by the `.m.rule.master` rule:
+    /// - If the rule is present and enabled, account notifications are disabled
+    ///   (`false`).
+    /// - If the rule is disabled or absent, account notifications are enabled
+    ///   (`true`).
+    pub(crate) fn is_account_notifications_enabled(&self) -> bool {
+        self.ruleset
+            .get(RuleKind::Override, PredefinedOverrideRuleId::Master)
+            .is_none_or(|r| !r.enabled())
+    }
+
     /// Get whether a rule is enabled.
     pub(crate) fn is_enabled(
         &self,
@@ -266,6 +279,15 @@ impl Rules {
                     }
                 }
                 Command::SetPushRuleEnabled { kind, rule_id, enabled } => {
+                    if kind == RuleKind::Override
+                        && rule_id == PredefinedOverrideRuleId::Master.as_str()
+                        && self
+                            .ruleset
+                            .get(RuleKind::Override, PredefinedOverrideRuleId::Master)
+                            .is_none()
+                    {
+                        self.ruleset.override_.insert(ConditionalPushRule::master());
+                    }
                     _ = self.ruleset.set_enabled(kind, rule_id, enabled);
                 }
                 Command::SetPushRuleActions { kind, rule_id, actions } => {
@@ -324,7 +346,7 @@ pub(crate) mod tests {
     use ruma::push::{
         Action, EventMatchConditionData, NewConditionalPushRule, NewPushRule,
         PredefinedContentRuleId, PredefinedOverrideRuleId, PredefinedUnderrideRuleId,
-        PushCondition, RuleKind,
+        PushCondition, RuleKind, Ruleset,
     };
 
     use super::RuleCommands;
@@ -731,5 +753,32 @@ pub(crate) mod tests {
         let mut room_ids = rules.get_rooms_with_user_defined_rules(Some(true));
         room_ids.sort();
         assert_eq!(room_ids, [TestRoom::Default.as_str(), TestRoom::Invited.as_str()]);
+    }
+
+    #[async_test]
+    async fn test_is_account_notifications_enabled() {
+        // Initial state from default server ruleset: `.m.rule.master` is
+        // disabled, so account notifications are enabled.
+        let ruleset = get_server_default_ruleset();
+        let rules = Rules::new(ruleset);
+        assert!(rules.is_account_notifications_enabled());
+
+        // When `.m.rule.master` is enabled, account notifications are disabled.
+        let mut ruleset = get_server_default_ruleset();
+        ruleset.set_enabled(RuleKind::Override, PredefinedOverrideRuleId::Master, true).unwrap();
+        let rules = Rules::new(ruleset);
+        assert!(!rules.is_account_notifications_enabled());
+
+        // When `.m.rule.master` is disabled, account notifications are enabled.
+        let mut ruleset = get_server_default_ruleset();
+        ruleset.set_enabled(RuleKind::Override, PredefinedOverrideRuleId::Master, false).unwrap();
+        let rules = Rules::new(ruleset);
+        assert!(rules.is_account_notifications_enabled());
+
+        // When `.m.rule.master` is absent (e.g. empty ruleset), account
+        // notifications are enabled.
+        let ruleset = Ruleset::new();
+        let rules = Rules::new(ruleset);
+        assert!(rules.is_account_notifications_enabled());
     }
 }
